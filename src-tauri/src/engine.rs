@@ -167,48 +167,44 @@ impl Engine {
         Ok("updated")
     }
 
-    /// The first half of `locate`: the player's pick, then launcher records.
-    fn placed(&self, g: &Game, gs: Option<&GameState>, pc: &Pc) -> Option<(PathBuf, String)> {
-        if let Some(folder) = gs.and_then(|s| s.folder.as_ref()).filter(|f| f.is_dir()) {
-            return Some((folder.clone(), g.launcher.clone()));
+    /// Install folder of each game and the launcher it was found through: the player's pick, then
+    /// launcher records, then the player's library folders, then the game's own folders. An empty
+    /// path means installed, location unknown. The library folders are searched once for every
+    /// game still missing by then, and not at all when none is.
+    fn locate(&self, games: &[Game], state: &State, pc: &Pc) -> Vec<Option<(PathBuf, String)>> {
+        let placed = |g: &Game| {
+            let pick = state.games.get(&g.slug).and_then(|s| s.folder.as_ref()).filter(|f| f.is_dir());
+            if let Some(folder) = pick {
+                return Some((folder.clone(), g.launcher.clone()));
+            }
+            pc.install_location(g).map(|(location, via)| (location, via.unwrap_or(&g.launcher).to_string()))
+        };
+        let mut places: Vec<_> = games.iter().map(placed).collect();
+        let missing = games.iter().zip(&places).filter(|(_, place)| place.is_none());
+        let exes: Vec<&str> = missing.filter_map(|(g, _)| g.find.exe.as_deref()).collect();
+        let in_libs = detect::find_in_libraries(&state.libraries, &exes);
+        for (g, place) in games.iter().zip(&mut places).filter(|(_, place)| place.is_none()) {
+            let found = g.find.exe.as_ref().and_then(|exe| in_libs.get(exe)).cloned().or_else(|| {
+                let roots = roots(pc, None);
+                g.find.paths.iter().filter_map(|p| catalog::expand(p, &roots).ok()).find(|p| p.exists())
+            });
+            *place = found.map(|p| (p, g.launcher.clone()));
         }
-        pc.install_location(g).map(|(location, via)| (location, via.unwrap_or(&g.launcher).to_string()))
+        places
     }
 
-    /// Install folders, by exe, of the games only the player's library folders can place.
-    /// Nothing is searched when the pick and the launchers place every game.
-    fn in_libraries(&self, games: &[Game], state: &State, pc: &Pc) -> HashMap<String, PathBuf> {
-        if state.libraries.is_empty() {
-            return HashMap::new();
-        }
-        let missing = games.iter().filter(|g| self.placed(g, state.games.get(&g.slug), pc).is_none());
-        let exes: Vec<&str> = missing.filter_map(|g| g.find.exe.as_deref()).collect();
-        detect::find_in_libraries(&state.libraries, &exes)
-    }
-
-    /// Install folder and the launcher it was found through: the player's pick, then launcher
-    /// records, then the player's library folders (`in_libs`), then the game's own folders. An
-    /// empty path means installed, location unknown.
-    fn locate(&self, g: &Game, gs: Option<&GameState>, in_libs: &HashMap<String, PathBuf>, pc: &Pc) -> Option<(PathBuf, String)> {
-        if let Some(placed) = self.placed(g, gs, pc) {
-            return Some(placed);
-        }
-        if let Some(found) = g.find.exe.as_ref().and_then(|exe| in_libs.get(exe)) {
-            return Some((found.clone(), g.launcher.clone()));
-        }
-        let roots = roots(pc, None);
-        let found = g.find.paths.iter().filter_map(|p| catalog::expand(p, &roots).ok()).find(|p| p.exists());
-        found.map(|p| (p, g.launcher.clone()))
+    fn locate_one(&self, g: &Game, state: &State, pc: &Pc) -> Option<(PathBuf, String)> {
+        self.locate(std::slice::from_ref(g), state, pc).pop().flatten()
     }
 
     pub fn scan(&self, cat: &Catalog, pc: &Pc) -> Result<Vec<GameView>, String> {
         let state = self.load_state()?;
-        let in_libs = self.in_libraries(&cat.games, &state, pc);
-        Ok(cat.games.iter().map(|g| self.view(g, state.games.get(&g.slug), &in_libs, pc)).collect())
+        let places = self.locate(&cat.games, &state, pc);
+        Ok(cat.games.iter().zip(places).map(|(g, place)| self.view(g, state.games.get(&g.slug), place, pc)).collect())
     }
 
-    fn view(&self, g: &Game, gs: Option<&GameState>, in_libs: &HashMap<String, PathBuf>, pc: &Pc) -> GameView {
-        let (location, launcher) = match self.locate(g, gs, in_libs, pc) {
+    fn view(&self, g: &Game, gs: Option<&GameState>, place: Option<(PathBuf, String)>, pc: &Pc) -> GameView {
+        let (location, launcher) = match place {
             Some((path, via)) => (Some(path), via),
             None => (None, g.launcher.clone()),
         };
@@ -288,11 +284,10 @@ impl Engine {
             return Err(detect::close_before_applying(&g.name));
         }
         let mut state = self.load_state()?;
-        let in_libs = self.in_libraries(std::slice::from_ref(g), &state, pc);
-        let gs = state.games.entry(slug.to_string()).or_default();
         let (location, _) = self
-            .locate(g, Some(gs), &in_libs, pc)
+            .locate_one(g, &state, pc)
             .ok_or_else(|| format!("{} isn't installed here. Set its folder in Library.", g.name))?;
+        let gs = state.games.entry(slug.to_string()).or_default();
         let roots = roots(pc, Some(&location));
         let mut targets = Vec::new();
         for f in &g.files {
@@ -490,8 +485,7 @@ impl Engine {
             return if dir.is_dir() { Ok(dir) } else { Err("No backups yet.".into()) };
         }
         let state = self.load_state()?;
-        let in_libs = self.in_libraries(std::slice::from_ref(g), &state, pc);
-        let location = self.locate(g, state.games.get(slug), &in_libs, pc).map(|(path, _)| path);
+        let location = self.locate_one(g, &state, pc).map(|(path, _)| path);
         let roots = roots(pc, location.as_deref());
         g.files
             .iter()
@@ -842,13 +836,12 @@ mod tests {
         assert_eq!(found[0], own, "no exe to look for: the game's own folder still counts");
         assert_eq!(found[1..], [Some(lib.join("Epic").join("one")), Some(lib.join("Epic").join("two")), Some(elsewhere.clone())]);
 
-        // Nothing is searched once the pick and the launchers place every game.
+        // The pick wins over a library folder that also holds the game.
         let mut state = fx.engine.load_state().unwrap();
         for slug in ["one", "two"] {
             state.games.entry(slug.into()).or_default().folder = Some(elsewhere.clone());
         }
         fx.engine.save_state(&state).unwrap();
-        assert!(fx.engine.in_libraries(&fx.cat.games, &state, &fx.pc).is_empty());
         assert_eq!(locations()[1..], [Some(elsewhere.clone()), Some(elsewhere.clone()), Some(elsewhere)]);
     }
 
