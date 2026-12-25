@@ -858,6 +858,35 @@ function setChip(state, text, detail = "") {
   tip($("catalog-chip"), detail);
 }
 
+async function readCatalogBytes(response, url) {
+  if (!response.body) throw new Error(`${hostOf(url)} sent no catalog body.`);
+  const limit = 4 * 1024 * 1024; // Match the engine, counting decoded bytes.
+  const reader = response.body.getReader();
+  let bytes = new Uint8Array(0);
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return Array.from(bytes.subarray(0, size));
+      const end = size + value.byteLength;
+      if (end > limit) {
+        // A stalled or failed cancellation must not hide the size error.
+        reader.cancel().catch(() => {});
+        throw new Error(`${hostOf(url)} sent a catalog that is too large.`);
+      }
+      if (end > bytes.length) {
+        const next = new Uint8Array(Math.min(limit, Math.max(end, bytes.length * 2)));
+        next.set(bytes);
+        bytes = next;
+      }
+      bytes.set(value, size);
+      size = end;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 function hostOf(url) {
   try { return new URL(url).host; } catch { return "the update server"; }
 }
@@ -895,10 +924,7 @@ async function refreshCatalog() {
     [json, sig] = await Promise.all([hosts.catalogUrl, hosts.catalogSigUrl].map(async (url) => {
       const r = await fetch(url, { cache: "no-store" });
       if (!r.ok) throw new Error(httpFailure(url, r.status));
-      const bytes = new Uint8Array(await r.arrayBuffer());
-      // The engine has the same limit; this keeps a huge download from crossing into it at all.
-      if (bytes.length > 4 * 1024 * 1024) throw new Error(`${hostOf(url)} sent a catalog that is too large.`);
-      return Array.from(bytes);
+      return readCatalogBytes(r, url);
     }));
   } catch (e) {
     setChip("error", "Configs offline", `Couldn't check for new configs. ${errText(e)} Using the configs already on this PC.`);
