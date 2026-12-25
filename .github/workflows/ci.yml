@@ -1,21 +1,42 @@
 name: CI
 
+# Pull requests, main and release tags. A branch with no pull request can be checked
+# by hand from the Actions tab. Tags stay here because release.yml has no clippy or
+# UI checks.
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
 # Read-only token: these jobs only build and test.
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run. Main and tag runs always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Smaller build cache. Panics still show file and line.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  test:
-    runs-on: windows-latest
+  # Everything that needs only Node.
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: catalog.json matches games/
         run: node tools/build-catalog.mjs --check
+
+      # Same allowlist as the engine test. Release and test-build run this without the flag.
+      - name: catalog signature matches the embedded keys
+        run: node tools/verify-catalog.mjs --allow-known-unsigned
 
       - name: Update hosts are allowed by the CSP
         run: node tools/check-hosts.mjs
@@ -27,10 +48,19 @@ jobs:
           node --check ui/mock.js
           node --test tools/updates.test.mjs tools/catalog-crypto.test.mjs
 
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Also run on Windows, where a line-ending conversion would break the signed bytes.
+      - name: catalog.json matches games/
+        run: node tools/build-catalog.mjs --check
+
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
-          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -41,9 +71,20 @@ jobs:
       - name: Engine tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      # Same allowlist as the engine test. Release and test-build run this without the flag.
-      - name: catalog signature matches the embedded keys
-        run: node tools/verify-catalog.mjs --allow-known-unsigned
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
 
       - name: Lint
         run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
