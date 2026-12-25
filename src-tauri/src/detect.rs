@@ -110,24 +110,54 @@ pub fn hardware() -> Vars {
     }
 }
 
-/// Install folder of a game inside one of the player's library folders: the shallowest folder
-/// up to four levels down that holds `exe`. Four levels covers a folder per launcher with that
-/// launcher's own layout inside, e.g. D:\Games\Steam\steamapps\common\<game> and
-/// D:\Games\Epic Games\<game>.
-// ponytail: lists every folder to that depth on each scan (a few hundred on a typical games
-// drive). Cache the folder list per scan if a big drive makes scans slow.
-pub fn find_in_libraries(libs: &[PathBuf], exe: &str) -> Option<PathBuf> {
-    let children = |dir: &PathBuf| -> Vec<PathBuf> {
-        std::fs::read_dir(dir).map(|it| it.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
-    };
+/// Install folder of each of `exes` found inside the player's library folders: the shallowest
+/// folder up to four levels down that holds that exe, earlier libraries first. Four levels
+/// covers a folder per launcher with that launcher's own layout inside, e.g.
+/// D:\Games\Steam\steamapps\common\<game> and D:\Games\Epic Games\<game>.
+/// One walk serves every exe and ends at the level where the last one turns up.
+pub fn find_in_libraries(libs: &[PathBuf], exes: &[&str]) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    let mut missing = exes.to_vec();
     let mut level = libs.to_vec();
-    for _ in 0..4 {
-        level = level.iter().flat_map(children).collect();
-        if let Some(hit) = level.iter().find(|dir| dir.join(exe).is_file()) {
-            return Some(hit.clone());
+    for depth in 1..=4 {
+        if missing.is_empty() {
+            break;
         }
+        level = each(&level, subfolders).into_iter().flatten().collect();
+        let hits = each(&level, |dir| missing.iter().map(|exe| dir.join(exe).is_file()).collect::<Vec<_>>());
+        for (dir, hits) in level.iter().zip(hits) {
+            for (exe, _) in missing.iter().zip(hits).filter(|(_, hit)| *hit) {
+                // A listing can name a folder Windows won't open by that name, e.g. "Game " with
+                // a trailing space. Only folders that open the normal way count.
+                if !found.contains_key(*exe) && dir.ancestors().take(depth).all(Path::is_dir) {
+                    found.insert(exe.to_string(), dir.clone());
+                }
+            }
+        }
+        missing.retain(|exe| !found.contains_key(*exe));
     }
-    None
+    found
+}
+
+/// Folders directly inside `dir`, links and junctions to folders included. The listing already
+/// says what each entry is; only a link needs a second look.
+fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    let is_dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()));
+    std::fs::read_dir(dir).map(|it| it.flatten().filter(is_dir).map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+/// `f` of every folder, in the same order. Long lists are split over a few threads, because
+/// nearly all the time goes to waiting on one small file system call after another.
+fn each<T: Send>(dirs: &[PathBuf], f: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    const THREADS: usize = 8;
+    if dirs.len() < 4 * THREADS {
+        return dirs.iter().map(|d| f(d)).collect();
+    }
+    let run = |part: &[PathBuf]| part.iter().map(|d| f(d)).collect::<Vec<T>>();
+    std::thread::scope(|s| {
+        let parts: Vec<_> = dirs.chunks(dirs.len().div_ceil(THREADS)).map(|part| s.spawn(move || run(part))).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    })
 }
 
 /// The quoted values on a VDF line, e.g. `"path"  "D:\\SteamLibrary"` -> ["path", "D:\SteamLibrary"].
@@ -408,14 +438,118 @@ mod tests {
             std::fs::write(lib.join(game).join(exe), "").unwrap();
         };
         let libs = vec![lib.join("missing"), lib.clone()];
-        assert_eq!(find_in_libraries(&libs, exe), None);
+        let find = |exe: &str| find_in_libraries(&libs, &[exe]).remove(exe);
+        assert_eq!(find(exe), None);
         place("Steam/steamapps/common/Rocket League");
-        assert_eq!(find_in_libraries(&libs, exe), Some(lib.join("Steam/steamapps/common/Rocket League")));
+        assert_eq!(find(exe), Some(lib.join("Steam/steamapps/common/Rocket League")));
         place("Epic Games/Rocket League"); // the shallowest copy wins
-        assert_eq!(find_in_libraries(&libs, exe), Some(lib.join("Epic Games/Rocket League")));
+        assert_eq!(find(exe), Some(lib.join("Epic Games/Rocket League")));
         place("a/b/c/d/Too Deep");
-        assert_eq!(find_in_libraries(&libs, "Other.exe"), None);
+        assert_eq!(find("Other.exe"), None);
         std::fs::remove_dir_all(lib).unwrap();
+    }
+
+    /// The one-exe-at-a-time search that find_in_libraries replaced, kept word for word to
+    /// check the shared walk against.
+    fn walk_per_exe(libs: &[PathBuf], exe: &str) -> Option<PathBuf> {
+        let children = |dir: &PathBuf| -> Vec<PathBuf> {
+            std::fs::read_dir(dir).map(|it| it.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default()
+        };
+        let mut level = libs.to_vec();
+        for _ in 0..4 {
+            level = level.iter().flat_map(children).collect();
+            if let Some(hit) = level.iter().find(|dir| dir.join(exe).is_file()) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn link(to: &Path, at: &Path) {
+        // A junction: unlike a symlink it needs no special rights.
+        let plain = |p: &Path| p.to_str().unwrap().replace('/', "\\"); // cmd reads / as a switch
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([at, to].map(plain)).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(not(windows))]
+    fn link(to: &Path, at: &Path) {
+        std::os::unix::fs::symlink(to, at).unwrap();
+    }
+
+    #[test]
+    fn one_walk_finds_what_a_walk_per_exe_found() {
+        let exes = ["Game.exe", "bin/win64/deep.exe", "UPPER.EXE", "Dot.exe.", "folder.exe", "linked.exe", "nowhere.exe", "Game.exe"];
+        let mut seed = 7u32;
+        let mut roll = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let mut hits = 0;
+        for round in 0..12 {
+            let root = temp(&format!("walk-{round}"));
+            let (a, b, out) = (root.join("a"), root.join("b"), root.join("outside"));
+            // Later rounds are wide enough to use threads. Copies land anywhere from the library
+            // folder itself (too shallow) to five levels down (too deep).
+            for i in 0..if round < 6 { 8 } else { 60 } {
+                let mut dir = if roll(2) == 0 { a.clone() } else { b.clone() };
+                for _ in 0..roll(6) {
+                    dir.push(format!("d{}", roll(if round < 6 { 3 } else { 40 })));
+                }
+                std::fs::create_dir_all(dir.join("bin/win64")).unwrap();
+                std::fs::write(dir.join("notes.txt"), "").unwrap();
+                match roll(12) {
+                    0 => std::fs::write(dir.join("game.EXE"), "").unwrap(),
+                    1 => std::fs::write(dir.join("bin/win64/deep.exe"), "").unwrap(),
+                    2 => std::fs::write(dir.join("upper.exe"), "").unwrap(),
+                    3 => std::fs::write(dir.join("Dot.exe"), "").unwrap(),
+                    4 => std::fs::create_dir_all(dir.join("folder.exe")).unwrap(),
+                    _ => std::fs::create_dir_all(dir.join(format!("empty{i}"))).unwrap(),
+                }
+            }
+            std::fs::create_dir_all(a.join("x/y")).unwrap();
+            std::fs::create_dir_all(out.join("Linked")).unwrap();
+            std::fs::write(out.join("Linked/linked.exe"), "").unwrap();
+            link(&out, &a.join("x/to-outside"));
+            link(&a, &a.join("x/y/loop"));
+            std::fs::create_dir_all(root.join("gone")).unwrap();
+            link(&root.join("gone"), &a.join("x/broken"));
+            std::fs::remove_dir(root.join("gone")).unwrap();
+
+            let file = a.join("notes.txt");
+            std::fs::write(&file, "").unwrap();
+            for libs in [vec![a.clone(), b.clone()], vec![b.clone(), root.join("missing"), file, a.clone(), a.join("x")], vec![root.clone()], vec![]] {
+                let found = find_in_libraries(&libs, &exes);
+                for exe in exes {
+                    assert_eq!(found.get(exe), walk_per_exe(&libs, exe).as_ref(), "round {round}, {exe} in {libs:?}");
+                }
+                hits += found.len();
+            }
+            assert_eq!(find_in_libraries(std::slice::from_ref(&a), &["linked.exe"])["linked.exe"], a.join("x/to-outside/Linked"));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        assert!(hits > 60, "the trees hold too few games to prove anything: {hits}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_windows_cannot_open_by_name_does_not_count() {
+        let lib = temp("odd-names");
+        let raw = std::fs::canonicalize(&lib).unwrap(); // \\?\ paths keep the trailing space
+        for dir in ["Game ", "Dots..", "Game /inner"] {
+            std::fs::create_dir_all(raw.join(dir.replace('/', "\\"))).unwrap();
+        }
+        for file in ["Game \\a.exe", "Dots..\\b.exe", "Game \\inner\\c.exe"] {
+            std::fs::write(raw.join(file), "").unwrap();
+        }
+        let libs = [lib];
+        let exes = ["a.exe", "b.exe", "c.exe"];
+        let found = find_in_libraries(&libs, &exes);
+        for exe in exes {
+            assert_eq!(found.get(exe), walk_per_exe(&libs, exe).as_ref(), "{exe}");
+        }
+        std::fs::remove_dir_all(raw).unwrap();
     }
 
     #[test]
