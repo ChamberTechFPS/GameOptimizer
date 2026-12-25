@@ -11,5 +11,10 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # These verify the signed catalog (catalog.rs), so a breaking release needs a reviewed port.
+      # Kept apart so that work does not hold up the other crates.
+      rustcrypto:
+        patterns: ["rsa", "sha2"]
       rust:
         patterns: ["*"]
+        exclude-patterns: ["rsa", "sha2"]
