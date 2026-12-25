@@ -709,6 +709,10 @@ const resetTweaks = (scope) => run(async () => {
 let runningEpoch = 0;
 let runningInFlight = false;
 const RUNNING_POLL_MS = 3000;
+// Without focus the player is usually in a game, and document.hidden stays false even when the
+// window is covered or minimized. Check once every 20 ticks (a minute) then. Coming back to the
+// window, or just pointing at it, checks at once, and apply always checks for itself.
+const UNFOCUSED_TICKS = 20;
 
 async function refreshRunning({ force = false } = {}) {
   if ((busy && !force) || document.hidden || runningInFlight || !view.games.length) return;
@@ -737,10 +741,14 @@ async function refreshRunning({ force = false } = {}) {
 }
 
 function watchRunning() {
-  const tick = () => refreshRunning();
-  document.addEventListener("visibilitychange", tick);
-  window.addEventListener("focus", tick);
-  setInterval(tick, RUNNING_POLL_MS);
+  let waited = 0;
+  const check = () => { waited = 0; refreshRunning(); };
+  document.addEventListener("visibilitychange", check);
+  window.addEventListener("focus", check);
+  document.documentElement.addEventListener("pointerenter", check);
+  setInterval(() => {
+    if (document.hasFocus() || ++waited >= UNFOCUSED_TICKS) check();
+  }, RUNNING_POLL_MS);
 }
 
 function showBlocked(g, raw) {
