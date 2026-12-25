@@ -888,22 +888,34 @@ async function loadHosts() {
 }
 
 // The webview downloads; the engine verifies the signature before anything is used.
-async function refreshCatalog() {
+async function checkedFetch(url, signal, headers) {
+  const r = await fetch(url, { cache: "no-store", signal, headers });
+  if (!r.ok) throw Object.assign(new Error(httpFailure(url, r.status)), { status: r.status });
+  return r;
+}
+
+function refreshCatalog() {
   setChip("checking", "Checking…", "Checking for new configs.");
-  let json, sig;
-  try {
-    [json, sig] = await Promise.all([hosts.catalogUrl, hosts.catalogSigUrl].map(async (url) => {
-      const r = await fetch(url, { cache: "no-store" });
-      if (!r.ok) throw new Error(httpFailure(url, r.status));
-      const bytes = new Uint8Array(await r.arrayBuffer());
-      // The engine has the same limit; this keeps a huge download from crossing into it at all.
-      if (bytes.length > 4 * 1024 * 1024) throw new Error(`${hostOf(url)} sent a catalog that is too large.`);
-      return Array.from(bytes);
-    }));
-  } catch (e) {
-    setChip("error", "Configs offline", `Couldn't check for new configs. ${errText(e)} Using the configs already on this PC.`);
-    return;
-  }
+  const read = (signal) => Promise.all([hosts.catalogUrl, hosts.catalogSigUrl].map(async (url) => {
+    const r = await checkedFetch(url, signal);
+    const bytes = new Uint8Array(await r.arrayBuffer());
+    // The engine has the same limit; this keeps a huge download from crossing into it at all.
+    if (bytes.length > 4 * 1024 * 1024) throw new Error(`${hostOf(url)} sent a catalog that is too large.`);
+    return Array.from(bytes);
+  }));
+  ChamberUpdates.startCheck(read, async ([json, sig]) => {
+    while (busy || $("drawer").open || $("sheet").open) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    await run(() => installCatalog(json, sig));
+  }, (e) => {
+    if ($("catalog-chip").dataset.state !== "error") {
+      setChip("error", "Configs offline", `Couldn't check for new configs. ${errText(e)} Using the configs already on this PC.`);
+    }
+  });
+}
+
+async function installCatalog(json, sig) {
   try {
     const r = await invoke("install_catalog", { json, sig });
     if (r.status === "updated") await scan();
@@ -924,18 +936,14 @@ function showUpdateError(detail) {
   chip.onclick = null;
 }
 
-async function checkAppUpdate() {
+function checkAppUpdate() {
   const chip = $("update-chip");
-  try {
-    const r = await fetch(hosts.releasesUrl, {
-      cache: "no-store",
-      headers: { Accept: "application/vnd.github+json" },
-    });
-    if (!r.ok) {
-      showUpdateError(httpFailure(hosts.releasesUrl, r.status));
-      return;
-    }
-    const choice = ChamberUpdates.chooseRelease(await r.json(), appVersion, hosts);
+  const read = async (signal) => {
+    const r = await checkedFetch(hosts.releasesUrl, signal, { Accept: "application/vnd.github+json" });
+    return r.json();
+  };
+  ChamberUpdates.startCheck(read, (body) => {
+    const choice = ChamberUpdates.chooseRelease(body, appVersion, hosts);
     if (choice.status === "error") {
       showUpdateError(choice.detail);
       return;
@@ -951,9 +959,9 @@ async function checkAppUpdate() {
     chip.textContent = `v${choice.version} available`;
     tip(chip, "Open the release page");
     chip.onclick = () => openUrl(choice.url);
-  } catch (e) {
-    showUpdateError(errText(e));
-  }
+  }, (e) => {
+    if (chip.dataset.state !== "error") showUpdateError(errText(e));
+  });
 }
 
 // ---------- hover text ----------

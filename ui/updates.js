@@ -95,5 +95,73 @@
     return { status: "current" };
   }
 
-  return { parseSemver, compareSemver, formatSemver, chooseRelease };
+  function retryable(error) {
+    return error instanceof TypeError || error.name === "TimeoutError" ||
+      (error.status >= 500 && error.status < 600);
+  }
+
+  // Keep the signal alive through body consumption. Cancel the other catalog
+  // request when either half fails, before scheduling another pair.
+  async function download(read, timeout = (ms) => AbortSignal.timeout?.(ms)) {
+    const controller = new AbortController();
+    const deadline = timeout(30000);
+    const abort = () => controller.abort();
+    const timer = deadline ? null : setTimeout(abort, 30000);
+    deadline?.addEventListener("abort", abort);
+    try {
+      return await read(controller.signal);
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new DOMException("The update check timed out.", "TimeoutError");
+      }
+      controller.abort();
+      throw error;
+    } finally {
+      deadline?.removeEventListener("abort", abort);
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  function startCheck(read, accept, report, events = window, clock = window) {
+    const delays = [5000, 30000, 120000, 600000];
+    let count = 0;
+    let timer;
+    let running = false;
+    let reconnected = false;
+
+    function schedule(delay) {
+      clock.clearTimeout(timer);
+      timer = clock.setTimeout(attempt, delay);
+    }
+
+    function online() {
+      count = 0;
+      if (running) reconnected = true;
+      else schedule(2000);
+    }
+
+    async function attempt() {
+      running = true;
+      reconnected = false;
+      let value;
+      try {
+        value = await download(read, clock.timeout);
+      } catch (error) {
+        report(error);
+        if (!retryable(error)) events.removeEventListener("online", online);
+        else if (reconnected) schedule(2000);
+        else if (count < delays.length) schedule(delays[count++]);
+        return;
+      } finally {
+        running = false;
+      }
+      events.removeEventListener("online", online);
+      await accept(value);
+    }
+
+    events.addEventListener("online", online);
+    return attempt();
+  }
+
+  return { startCheck, retryable, parseSemver, compareSemver, formatSemver, chooseRelease };
 });
