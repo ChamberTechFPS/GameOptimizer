@@ -62,3 +62,93 @@ test("a single /releases/latest object still parses, and an empty list is curren
   assert.equal(one.version, "1.2.0");
   assert.equal(chooseRelease([], "1.0.0", { includePrereleases: false, releasePagePrefix: prefix }).status, "current");
 });
+
+const { startCheck, retryable } = createRequire(import.meta.url)("../ui/updates.js");
+
+test("only network failures, timeouts and 5xx retry", () => {
+  for (const error of [new TypeError("offline"), new DOMException("", "TimeoutError"), { status: 503 }]) {
+    assert.equal(retryable(error), true);
+  }
+  for (const error of [new SyntaxError(), new Error("too large"), ...[400, 403, 404, 429].map(status => ({ status }))]) {
+    assert.equal(retryable(error), false);
+  }
+});
+
+function fixture() {
+  const events = new EventTarget();
+  const timers = new Map();
+  const deadline = new AbortController();
+  const clock = {
+    timeout(ms) {
+      assert.equal(ms, 30000);
+      return deadline.signal;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    setTimeout(fn, ms) {
+      const id = Symbol();
+      timers.set(id, { fn, ms });
+      return id;
+    },
+  };
+  return {
+    events, clock, timers, deadline,
+    online: () => events.dispatchEvent(new Event("online")),
+    fire(ms) {
+      assert.equal(timers.size, 1);
+      const [[id, timer]] = timers;
+      assert.equal(timer.ms, ms);
+      timers.delete(id);
+      return timer.fn();
+    },
+  };
+}
+
+test("bounded retries restart on reconnect and stop after permanent errors", async () => {
+  const f = fixture();
+  let status = 502;
+  await startCheck(async () => { throw { status }; }, assert.fail, () => {}, f.events, f.clock);
+  for (const ms of [5000, 30000, 120000, 600000]) await f.fire(ms);
+  assert.equal(f.timers.size, 0);
+  f.online();
+  f.online();
+  await f.fire(2000);
+  status = 429;
+  await f.fire(5000);
+  f.online();
+  assert.equal(f.timers.size, 0);
+});
+
+test("a stalled body times out, remembering online without overlap", async () => {
+  const f = fixture();
+  let calls = 0;
+  let result, failure;
+  const pending = startCheck(async (signal) => {
+    if (++calls > 1) return "ok";
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  }, value => { result = value; }, error => { failure = error; }, f.events, f.clock);
+  f.online();
+  assert.equal(f.timers.size, 0);
+  f.deadline.abort();
+  await pending;
+  assert.equal(failure.name, "TimeoutError");
+  await f.fire(2000);
+  assert.equal(result, "ok");
+  f.online();
+  assert.equal(f.timers.size, 0);
+});
+
+test("a slow successful read wins over a reconnect and never repeats installation", async () => {
+  const f = fixture();
+  let finish;
+  let installs = 0;
+  const pending = startCheck(() => new Promise(resolve => { finish = resolve; }), async () => {
+    installs++;
+    f.online();
+    throw new Error("catalog rejected");
+  }, assert.fail, f.events, f.clock);
+  f.online();
+  finish("catalog");
+  await assert.rejects(pending, /catalog rejected/);
+  assert.equal(installs, 1);
+  assert.equal(f.timers.size, 0);
+});
