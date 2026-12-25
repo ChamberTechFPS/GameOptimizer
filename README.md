@@ -115,7 +115,8 @@ You need [Rust](https://rustup.rs) and Node.
 - Test the engine: `cargo test --manifest-path src-tauri/Cargo.toml`
 - Run the app on Windows: `npx @tauri-apps/cli@2.12.4 dev`
 - Build the installer: `npx @tauri-apps/cli@2.12.4 build -- --locked`
-- Preview the UI in any browser with sample data: `python3 -m http.server --directory ui`
+- Preview the UI in any browser with sample data: `node tools/ui-check.mjs --serve`
+- Check the UI in headless Edge or Chrome with sample data: `node tools/ui-check.mjs` (add `--shots <dir>` for screenshots)
 
 ## Questions
 
