@@ -16,6 +16,7 @@ let armedRevert = null; // Revert is two-step: first click arms it for 3 s
 let drawerSlug = null;
 // Windows tweak profiles, each tweak's state read live from the registry by the engine.
 let profiles = [];
+let tweaksReady = false; // Show details early, but wait for terms acceptance before enabling writes.
 let drawerProfile = null;
 let armedReset = null; // Reset is two-step, like Revert
 
@@ -340,8 +341,8 @@ function profileCard(p) {
   if (p.admin) note.append(tip(icon("shield"), "Windows asks for permission, because some of these apply to the whole PC."));
   const actions = el("div", "card-actions");
   actions.append(button("Details", "btn-ghost", () => openProfile(p.id)));
-  if (touched(p)) actions.append(resetButton(p.id, "Reset"));
-  if (p.applied < p.total) actions.append(button("Apply", "btn-outline", () => applyProfile(p)));
+  if (tweaksReady && touched(p)) actions.append(resetButton(p.id, "Reset"));
+  if (tweaksReady && p.applied < p.total) actions.append(button("Apply", "btn-outline", () => applyProfile(p)));
   const foot = el("div", "card-foot");
   foot.append(note, actions);
   c.append(head, summary, list, foot);
@@ -358,7 +359,7 @@ function renderTweaks() {
 
   const all = $("tweaks-reset-all");
   const armed = armedReset === "all";
-  all.hidden = !profiles.some(touched);
+  all.hidden = !tweaksReady || !profiles.some(touched);
   all.replaceChildren(...(armed ? [] : [icon("undo")]), armed ? "Confirm reset" : "Reset all");
   all.className = `btn ${armed ? "btn-danger" : ""}`.trim();
 }
@@ -404,8 +405,8 @@ function renderProfileDrawer(p) {
 
   const foot = el("div", "drawer-foot");
   if (p.applied === p.total && p.total > 0) foot.append(tuneOffer());
-  if (touched(p)) foot.append(resetButton(p.id, "Reset to defaults"));
-  if (p.applied < p.total) foot.append(button(`Apply ${p.name}`, "btn-primary", () => applyProfile(p)));
+  if (tweaksReady && touched(p)) foot.append(resetButton(p.id, "Reset to defaults"));
+  if (tweaksReady && p.applied < p.total) foot.append(button(`Apply ${p.name}`, "btn-primary", () => applyProfile(p)));
   else foot.append(button("Close", "", () => d.close()));
   d.replaceChildren(head, body, foot);
 }
@@ -670,13 +671,29 @@ async function scan() {
     toast(`Scan failed: ${errText(e)}`, "error");
     return;
   }
+  rerender();
+}
+
+// A manual Rescan can overtake the initial read.
+let tweaksEpoch = 0;
+async function scanTweaks() {
+  const epoch = ++tweaksEpoch;
   try {
-    profiles = (await invoke("tweaks_scan")).profiles;
+    const result = await invoke("tweaks_scan");
+    if (epoch !== tweaksEpoch) return;
+    profiles = result.profiles;
   } catch (e) {
+    if (epoch !== tweaksEpoch) return;
     profiles = [];
     toast(`Couldn't read the Windows tweaks: ${errText(e)}`, "error");
   }
-  rerender();
+  refreshProfiles();
+}
+
+function refreshProfiles() {
+  hideTip();
+  renderTweaks();
+  if (drawerProfile && $("drawer").open) renderDrawer();
 }
 
 // Windows shows its permission prompt during these when a tweak covers the whole PC.
@@ -689,7 +706,7 @@ const applyProfile = (p) => run(async () => {
   } catch (e) {
     toast(errText(e), "error");
   }
-  await scan();
+  await scanTweaks();
 });
 
 const resetTweaks = (scope) => run(async () => {
@@ -701,7 +718,7 @@ const resetTweaks = (scope) => run(async () => {
   } catch (e) {
     toast(errText(e), "error");
   }
-  await scan();
+  await scanTweaks();
 });
 
 // Process check only, every few seconds and whenever the window is focused again.
@@ -1104,7 +1121,7 @@ showSpecs(recall("specs") !== "closed");
 $("specs-btn").onclick = () => showSpecs(document.body.classList.contains("no-specs"));
 $("specs-copy").onclick = copySpecs;
 
-$("rescan-btn").onclick = () => run(scan);
+$("rescan-btn").onclick = () => run(() => Promise.all([scanTweaks(), scan()]));
 $("library-btn").onclick = openSheet;
 $("optimize-all").onclick = optimizeAll;
 $("tweaks-reset-all").onclick = () => {
@@ -1127,10 +1144,13 @@ $("drawer").addEventListener("close", () => { drawerSlug = null; drawerProfile =
   appVersion = await window.__TAURI__.app.getVersion().catch(() => appVersion);
   $("version").textContent = appVersion;
   loadSpecs();
+  scanTweaks();
   await scan();
   watchRunning();
   const terms = await loadTerms();
   if (view.terms < terms.version) await welcome(terms);
+  tweaksReady = true;
+  refreshProfiles();
   try {
     hosts = await loadHosts();
   } catch (e) {

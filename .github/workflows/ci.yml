@@ -20,6 +20,9 @@ jobs:
       - name: Update hosts are allowed by the CSP
         run: node tools/check-hosts.mjs
 
+      - name: PC Optimization UI tests
+        run: node --test tools/tweaks-ui.test.mjs
+
       - name: UI syntax and update-check tests
         run: |
           node --check ui/app.js
