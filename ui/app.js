@@ -631,7 +631,7 @@ function renderSheet() {
     const box = el("input");
     box.type = "checkbox";
     box.checked = !g.hidden;
-    box.onchange = () => setHidden(g, !box.checked);
+    box.onchange = () => setHidden(g.slug, !box.checked);
     show.append(box, "Show");
 
     li.append(tile(g, "sm"), info, button(g.folder ? "Change folder" : "Set folder", "btn-ghost", () => pickFolder(g), "folder"));
@@ -841,9 +841,16 @@ const clearFolder = (g) => run(async () => {
   await scan();
 });
 
-const setHidden = (g, hidden) => run(async () => {
-  await invoke("set_hidden", { slug: g.slug, hidden }).catch((e) => toast(errText(e), "error"));
-  await scan();
+const setHidden = (slug, hidden) => run(async () => {
+  try {
+    await invoke("set_hidden", { slug, hidden });
+    // A scan may have replaced the game since the sheet was rendered.
+    const game = view.games.find((g) => g.slug === slug);
+    if (game) game.hidden = hidden;
+  } catch (e) {
+    toast(errText(e), "error");
+  }
+  rerender(); // Also restore the checkbox if the save failed.
 });
 
 function openFolder(g, which) {
