@@ -25,7 +25,7 @@ jobs:
           node --check ui/app.js
           node --check ui/updates.js
           node --check ui/mock.js
-          node --test tools/updates.test.mjs tools/catalog-crypto.test.mjs
+          node --test tools/updates.test.mjs tools/catalog-crypto.test.mjs tools/tweaks-ui.test.mjs
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
